@@ -1,0 +1,311 @@
+import asyncio
+import logging
+import sqlite3
+import random
+import string
+from datetime import datetime
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.fsm.storage.memory import MemoryStorage
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# --- КОНФИГУРАЦИЯ ---
+API_TOKEN = ''
+DB_FILE = 'shopping.db'
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+scheduler = AsyncIOScheduler()
+
+# --- СОСТОЯНИЯ (FSM) ---
+class Form(StatesGroup):
+    main_menu_id = State()  # ID основного сообщения ("окна")
+    waiting_for_group_name = State()
+    waiting_for_invite_code = State()
+    waiting_for_item_name = State()
+    waiting_for_expense_data = State()
+
+# --- БАЗА ДАННЫХ ---
+def db_init():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY, 
+        username TEXT, 
+        full_name TEXT, 
+        group_id INTEGER DEFAULT NULL)''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS groups (
+        group_id INTEGER PRIMARY KEY AUTOINCREMENT, 
+        group_name TEXT, 
+        invite_code TEXT UNIQUE,
+        reminder_time TEXT DEFAULT "09:00")''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS shopping_list (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, 
+        group_id INTEGER, 
+        item_name TEXT, 
+        created_by TEXT)''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS expenses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, 
+        user_id INTEGER, 
+        group_id INTEGER, 
+        amount REAL, 
+        description TEXT)''')
+    conn.commit()
+    conn.close()
+
+def get_user_group(user_id):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT group_id, full_name FROM users WHERE user_id = ?', (user_id,))
+    res = cursor.fetchone()
+    conn.close()
+    return res if res else (None, "Пользователь")
+
+# --- ЛОГИКА "ОДНОГО ОКНА" ---
+async def update_window(chat_id, state, text, kb=None):
+    """Редактирует старое сообщение или отправляет новое, если старое недоступно."""
+    data = await state.get_data()
+    msg_id = data.get("main_menu_id")
+    
+    try:
+        await bot.edit_message_text(text, chat_id, msg_id, reply_markup=kb, parse_mode="Markdown")
+    except Exception:
+        new_msg = await bot.send_message(chat_id, text, reply_markup=kb, parse_mode="Markdown")
+        await state.update_data(main_menu_id=new_msg.message_id)
+
+# --- КЛАВИАТУРЫ ---
+def kb_main():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Список", callback_data="list"), InlineKeyboardButton(text="➕ Добавить", callback_data="add")],
+        [InlineKeyboardButton(text="💰 Баланс", callback_data="balance"), InlineKeyboardButton(text="💸 Расход", callback_data="exp")],
+        [InlineKeyboardButton(text="🎲 Рулетка", callback_data="roll")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")]
+    ])
+
+def kb_back():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="to_main")]])
+
+# --- НАПОМИНАНИЯ ---
+async def send_daily_reminders():
+    now = datetime.now().strftime("%H:%M")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT group_id, group_name FROM groups WHERE reminder_time = ?', (now,))
+    groups = cursor.fetchall()
+    
+    for gid, gname in groups:
+        cursor.execute('SELECT item_name FROM shopping_list WHERE group_id = ?', (gid,))
+        items = cursor.fetchall()
+        if items:
+            list_text = "\n".join([f"• {i[0]}" for i in items])
+            msg = f"🔔 **Напоминание для {gname}!**\nНужно купить:\n\n{list_text}"
+            cursor.execute('SELECT user_id FROM users WHERE group_id = ?', (gid,))
+            for user in cursor.fetchall():
+                try: await bot.send_message(user[0], msg, parse_mode="Markdown")
+                except: pass
+    conn.close()
+
+# --- ОБРАБОТЧИКИ ---
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    try: await message.delete() # Удаляем команду юзера
+    except: pass
+    await state.clear()
+    
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR IGNORE INTO users (user_id, username, full_name) VALUES (?, ?, ?)', 
+                   (message.from_user.id, message.from_user.username, message.from_user.full_name))
+    conn.commit()
+    conn.close()
+
+    gid, _ = get_user_group(message.from_user.id)
+    if gid:
+        text, kb = "🏠 **Главное меню**", kb_main()
+    else:
+        text = "👋 Ты пока не в группе. Создай её или вступи по коду!"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🏠 Создать группу", callback_data="make_g")],
+            [InlineKeyboardButton(text="🔑 Вступить по коду", callback_data="join_g")]
+        ])
+    
+    new_msg = await message.answer(text, reply_markup=kb, parse_mode="Markdown")
+    await state.update_data(main_menu_id=new_msg.message_id)
+
+@dp.callback_query()
+async def callbacks(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer() # Убирает "свечение" кнопок
+    chat_id = callback.message.chat.id
+    gid, full_name = get_user_group(callback.from_user.id)
+
+    if callback.data == "to_main":
+        await state.set_state(None)
+        await update_window(chat_id, state, "🏠 **Главное меню**", kb_main())
+
+    elif callback.data == "list":
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('SELECT item_name, created_by FROM shopping_list WHERE group_id = ?', (gid,))
+        items = cursor.fetchall()
+        conn.close()
+        res = "📋 **Список покупок:**\n\n" + ("_Пусто_" if not items else "\n".join([f"• {i[0]} ({i[1]})" for i in items]))
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Очистить всё", callback_data="clear_list")],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="to_main")]
+        ])
+        await update_window(chat_id, state, res, kb)
+
+    elif callback.data == "clear_list":
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM shopping_list WHERE group_id = ?', (gid,))
+        conn.commit()
+        conn.close()
+        await update_window(chat_id, state, "🗑 Список очищен!", kb_back())
+
+    elif callback.data == "add":
+        await state.set_state(Form.waiting_for_item_name)
+        await update_window(chat_id, state, "📝 Напиши название товара:", kb_back())
+
+    elif callback.data == "balance":
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('''SELECT u.full_name, IFNULL(SUM(e.amount), 0) FROM users u 
+                          LEFT JOIN expenses e ON u.user_id = e.user_id AND e.group_id = ?
+                          WHERE u.group_id = ? GROUP BY u.user_id''', (gid, gid))
+        stats = cursor.fetchall()
+        conn.close()
+        total = sum(s[1] for s in stats)
+        avg = total / len(stats) if stats else 0
+        res = f"💰 **Баланс**\nВсего: {total:.0f} р.\nСредний чек: {avg:.0f} р.\n\n"
+        for name, spent in stats:
+            res += f"{'✅' if spent >= avg else '🔴'} {name}: {spent:.0f} р.\n"
+        await update_window(chat_id, state, res, kb_back())
+
+    elif callback.data == "exp":
+        await state.set_state(Form.waiting_for_expense_data)
+        await update_window(chat_id, state, "💸 Введи сумму и описание (через пробел):", kb_back())
+
+    elif callback.data == "roll":
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('SELECT full_name FROM users WHERE group_id = ?', (gid,))
+        members = [m[0] for m in cursor.fetchall()]
+        conn.close()
+        if members:
+            winner = random.choice(members)
+            await update_window(chat_id, state, f"🎲 Жребий пал на... **{winner}**! 🏃‍♂️", kb_back())
+
+    elif callback.data == "settings":
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('SELECT group_name, invite_code, reminder_time FROM groups WHERE group_id = ?', (gid,))
+        g_name, g_code, g_time = cursor.fetchone()
+        conn.close()
+        text = f"⚙️ **Настройки**\nГруппа: {g_name}\nКод: `{g_code}`\n⏰ Напоминание: {g_time}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⏰ Изменить время", callback_data="set_time")],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="to_main")]
+        ])
+        await update_window(chat_id, state, text, kb)
+
+    elif callback.data == "set_time":
+        btns = [[InlineKeyboardButton(text=f"{h:02d}:00", callback_data=f"time_{h:02d}:00") for h in range(i, i+4)] for i in range(0, 24, 4)]
+        btns.append([InlineKeyboardButton(text="🔙 Назад", callback_data="settings")])
+        await update_window(chat_id, state, "🕒 Выбери час для напоминания:", InlineKeyboardMarkup(inline_keyboard=btns))
+
+    elif callback.data.startswith("time_"):
+        new_time = callback.data.split("_")[1]
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('UPDATE groups SET reminder_time = ? WHERE group_id = ?', (new_time, gid))
+        conn.commit()
+        conn.close()
+        await update_window(chat_id, state, f"✅ Время напоминания изменено на {new_time}", kb_back())
+
+    elif callback.data == "make_g":
+        await state.set_state(Form.waiting_for_group_name)
+        await update_window(chat_id, state, "📝 Введи название группы:")
+
+    elif callback.data == "join_g":
+        await state.set_state(Form.waiting_for_invite_code)
+        await update_window(chat_id, state, "🔑 Введи 5-значный код:")
+
+# --- ВВОД ТЕКСТА (СОСТОЯНИЯ) ---
+@dp.message(F.text)
+async def handle_text(message: types.Message, state: FSMContext):
+    current_state = await state.get_state()
+    if not current_state: return
+    
+    chat_id = message.chat.id
+    gid, full_name = get_user_group(message.from_user.id)
+    text = message.text
+    try: await message.delete()
+    except: pass
+
+    if current_state == Form.waiting_for_group_name.state:
+        code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=5))
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('INSERT INTO groups (group_name, invite_code) VALUES (?, ?)', (text, code))
+        cursor.execute('UPDATE users SET group_id = ? WHERE user_id = ?', (cursor.lastrowid, message.from_user.id))
+        conn.commit()
+        conn.close()
+        await state.set_state(None)
+        await update_window(chat_id, state, f"✅ Группа создана!\nКод: `{code}`", kb_main())
+
+    elif current_state == Form.waiting_for_invite_code.state:
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('SELECT group_id FROM groups WHERE invite_code = ?', (text.upper(),))
+        res = cursor.fetchone()
+        if res:
+            cursor.execute('UPDATE users SET group_id = ? WHERE user_id = ?', (res[0], message.from_user.id))
+            conn.commit()
+            await state.set_state(None)
+            await update_window(chat_id, state, "🎉 Ты в группе!", kb_main())
+        else:
+            await update_window(chat_id, state, "❌ Неверный код. Попробуй еще раз:")
+        conn.close()
+
+    elif current_state == Form.waiting_for_item_name.state:
+        conn = sqlite3.connect(DB_FILE)
+        cursor = conn.cursor()
+        cursor.execute('INSERT INTO shopping_list (group_id, item_name, created_by) VALUES (?, ?, ?)', (gid, text, full_name))
+        conn.commit()
+        conn.close()
+        await state.set_state(None)
+        await update_window(chat_id, state, f"✅ **{text}** в списке!", kb_main())
+
+    elif current_state == Form.waiting_for_expense_data.state:
+        try:
+            parts = text.split(maxsplit=1)
+            amount = float(parts[0])
+            desc = parts[1] if len(parts) > 1 else "Расход"
+            conn = sqlite3.connect(DB_FILE)
+            cursor = conn.cursor()
+            cursor.execute('INSERT INTO expenses (user_id, group_id, amount, description) VALUES (?, ?, ?, ?)', 
+                           (message.from_user.id, gid, amount, desc))
+            conn.commit()
+            conn.close()
+            await state.set_state(None)
+            await update_window(chat_id, state, f"✅ Записано: {amount} р.", kb_main())
+        except:
+            await update_window(chat_id, state, "❌ Ошибка! Введи сумму числом (пример: `500 Сыр`):")
+
+# --- ЗАПУСК ---
+async def main():
+    db_init()
+    scheduler.add_job(send_daily_reminders, "interval", minutes=1)
+    scheduler.start()
+    print("Бот запущен. Чат будет чистым!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
